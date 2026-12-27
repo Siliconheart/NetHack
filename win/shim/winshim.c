@@ -5,6 +5,7 @@
 /* not an actual windowing port, but a fake win port for libnethack */
 
 #include "hack.h"
+#include "func_tab.h"
 #include <string.h>
 
 #ifdef SHIM_GRAPHICS
@@ -44,7 +45,90 @@ void shim_graphics_set_callback(char *cbName) {
         debugf("un-setting shim_callback_name\n");
         shim_callback_name = NULL;
     }
-    /* TODO: free(shim_callback_name) during shutdown? */
+/* TODO: free(shim_callback_name) during shutdown? */
+}
+
+/* Helpers for the browser shell to pick an extended command (#) by name.
+ * The shell implements window_procs.win_get_ext_cmd itself, but needs to map
+ * a typed command name back to an index in extcmdlist[]. */
+static int
+shim_lower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+}
+
+static int
+shim_strncaseeq(const char *a, const char *b, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        int ca = shim_lower((unsigned char) a[i]);
+        int cb = shim_lower((unsigned char) b[i]);
+        if (ca != cb) return 0;
+        if (!ca) return 1;
+    }
+    return 1;
+}
+
+/* Exact name match wins; otherwise a unique prefix.  Returns the extcmdlist
+ * index, -1 for unknown, or -2 for an ambiguous prefix. */
+EMSCRIPTEN_KEEPALIVE
+int
+shim_ext_cmd_lookup(const char *text)
+{
+    const struct ext_func_tab *efp;
+    size_t n;
+    int idx = 0, found = -1, matches = 0;
+
+    if (!text) return -1;
+    while (*text == '#' || *text == ' ') text++;
+    n = strlen(text);
+    if (!n) return -1;
+    for (efp = extcmdlist; efp->ef_txt; efp++, idx++) {
+        if ((efp->flags & (CMD_NOT_AVAILABLE | INTERNALCMD | PREFIXCMD)) != 0)
+            continue;
+        if (!wizard && (efp->flags & WIZMODECMD) != 0)
+            continue;
+        if (shim_strncaseeq(efp->ef_txt, text, n)) {
+            if (strlen(efp->ef_txt) == n) return idx;
+            found = idx;
+            matches++;
+        }
+    }
+    return matches == 1 ? found : (matches > 1 ? -2 : -1);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int
+shim_ext_cmd_count(void)
+{
+    int n = 0;
+    while (extcmdlist[n].ef_txt) n++;
+    return n;
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char *
+shim_ext_cmd_name(int idx)
+{
+    int n = shim_ext_cmd_count();
+    return (idx >= 0 && idx < n) ? extcmdlist[idx].ef_txt : "";
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char *
+shim_ext_cmd_desc(int idx)
+{
+    int n = shim_ext_cmd_count();
+    return (idx >= 0 && idx < n) ? extcmdlist[idx].ef_desc : "";
+}
+
+EMSCRIPTEN_KEEPALIVE
+int
+shim_ext_cmd_flags(int idx)
+{
+    int n = shim_ext_cmd_count();
+    return (idx >= 0 && idx < n) ? (int) extcmdlist[idx].flags : 0;
 }
 void local_callback (const char *cb_name, const char *shim_name, void *ret_ptr, const char *fmt_str, void *args);
 
@@ -182,9 +266,120 @@ void shim_update_inventory(int a1 UNUSED) {
 
 void shim_player_selection() {
     boolean do_genl_player_setup = shim_player_selection_or_tty();
+    /* Let the compact HUD know current experience points: with showexp on,
+     * the status port emits the BL_EXP field (experience points) in
+     * addition to BL_XP (experience level). */
+    flags.showexp = TRUE;
     if (do_genl_player_setup) {
-        genl_player_setup(80);
+        /* A 0 result means the player chose to quit (or cancelled) during
+         * character selection; stop here instead of falling through into
+         * newgame() with a half-chosen hero. */
+        if (!genl_player_setup(80)) {
+            /* Let the window system's exit hook run first so the shell can
+             * leave the in-game state, then terminate cleanly. */
+            exit_nhwindows((char *) 0);
+            nh_terminate(EXIT_SUCCESS);
+        }
     }
+}
+
+/* Current level's tile theme for the 3D shell:
+ * 0 main dungeon, 1 mines, 2 town, 3 sokoban, 4 gehennom/hell,
+ * 5 quest, 6 tutorial, 7 endgame. */
+EMSCRIPTEN_KEEPALIVE
+int
+shim_level_profile(void)
+{
+    if (In_tutorial(&u.uz)) return 6;
+    if (In_endgame(&u.uz)) return 7;
+    if (In_quest(&u.uz)) return 5;
+    if (svl.level.flags.has_town) return 2;
+    if (In_mines(&u.uz)) return 1;
+    if (In_sokoban(&u.uz)) return 3;
+    if (In_hell(&u.uz)) return 4;
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int
+shim_level_depth(void)
+{
+    return depth(&u.uz);
+}
+
+/* True when there is at least one object lying under the hero (pickup/loot
+ * prompt).  Used by the shell to surface a contextual "Pick up" action. */
+EMSCRIPTEN_KEEPALIVE
+int
+shim_hero_has_items(void)
+{
+    if (!u.ux || !u.uy)
+        return 0;
+    return OBJ_AT(u.ux, u.uy) ? 1 : 0;
+}
+
+/* True when a chest/box/sack/bag lies on the hero's square, so the shell
+ * can surface a contextual "Loot" action. */
+EMSCRIPTEN_KEEPALIVE
+int
+shim_hero_has_container(void)
+{
+    struct obj *otmp;
+
+    if (!u.ux || !u.uy)
+        return 0;
+    for (otmp = svl.level.objects[u.ux][u.uy]; otmp; otmp = otmp->nexthere)
+        if (Is_container(otmp))
+            return 1;
+    return 0;
+}
+
+/* 0 = not on stairs, 1 = up stairs/ladder, 2 = down stairs/ladder. */
+EMSCRIPTEN_KEEPALIVE
+int
+shim_hero_stairs(void)
+{
+    if (!u.ux || !u.uy)
+        return 0;
+    if (On_stairs_up(u.ux, u.uy))
+        return 1;
+    if (On_stairs_dn(u.ux, u.uy))
+        return 2;
+    return 0;
+}
+
+/* Hero gender after character selection / when resuming: 1 = female, 0 = male
+ * (NetHack's Ugender; polymorph-aware).  The shell uses it to pick the
+ * matching female role art (`*_f.jpg`) and falls back to the base art. */
+EMSCRIPTEN_KEEPALIVE
+int
+shim_hero_gender(void)
+{
+    return Ugender ? 1 : 0;
+}
+
+/* Description of the weapon(s) the hero is wielding, for the first-person
+ * viewmodel.  Returns one short skill name per hand (weapon_descr), packed:
+ *   ""                    -> bare hands / no weapon
+ *   "<primary>"           -> a single weapon in the right hand
+ *   "<primary>|<offhand>" -> dual wielding (off hand holds <offhand>)
+ * The shell maps these names onto viewmodel kinds; empty means bare hands. */
+EMSCRIPTEN_KEEPALIVE
+const char *
+shim_wielded_desc(void)
+{
+    static char buf[96];
+
+    buf[0] = '\0';
+    if (!uwep)
+        return buf;
+    if (u.twoweap && uswapwep) {
+        snprintf(buf, sizeof(buf), "%s|%s",
+                 weapon_descr(uwep), weapon_descr(uswapwep));
+        return buf;
+    }
+    snprintf(buf, sizeof(buf), "%s", weapon_descr(uwep));
+    return buf;
 }
 
 win_request_info *
@@ -299,7 +494,15 @@ EM_JS(void, local_callback, (const char *cb_name, const char *shim_name, void *r
             try {
                 wakeUp();
             } catch (e) {
-                
+                /* Leave this empty (upstream behaviour). A game-over exit() does
+                   NOT surface here: C exit() throws Emscripten's ExitStatus
+                   during the Asyncify rewind, and that is caught by the
+                   generated glue's callUserCallback() in nethack.js -- not by
+                   this wakeUp() catch. The host (bridge.js) is notified from
+                   callUserCallback's catch instead; see tools/patch_glue.py,
+                   which re-applies that one-line glue patch after any WASM
+                   rebuild. Do not add an onEngineExit notify here -- it would
+                   be dead code for ExitStatus and could mis-fire. */
             }
         });
 
